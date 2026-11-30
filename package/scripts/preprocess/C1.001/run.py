@@ -1,4 +1,5 @@
 import sys
+import pickle
 import argparse
 import os
 import networkx as nx
@@ -29,19 +30,24 @@ def parse_chebi(chebi_obo):
             "relationship: is_conjugate_base_of ",
             "relationship: is_tautomer_of ",
             "relationship: is_enantiomer_of ",
-            "relationship: has_role "]
+            "relationship: has_role ",
+            "relationship: RO:0000087 ",   # has_role
+            "relationship: RO:0018033 ",   # is_conjugate_base_of
+            "relationship: RO:0018034 ",   # is_conjugate_acid_of
+            "relationship: RO:0018036 ",   # is_tautomer_of
+            "relationship: RO:0018039 "]   # is_enantiomer_of
 
     f = open(chebi_obo, "r")
     terms = f.read().split("[Term]\n")
     for term in terms[1:]:
         term = term.split("\n")
-        chebi_id = term[0].split("id: ")[1]
+        chebi_id = term[0].split("id: ")[1].strip()
         CHEBI.add_node(chebi_id)
         parents = []
         for l in term[1:]:
             for cut in cuts:
                 if cut in l:
-                    parent_chebi_id = l.split(cut)[1]
+                    parent_chebi_id = l.split(cut)[1].split(" !")[0].strip()
                     parents += [parent_chebi_id]
         parents = sorted(set(parents))
         for p in parents:
@@ -111,7 +117,8 @@ def main(args):
         main._log.info("Parsing the ChEBI ontology...")
         CHEBI = parse_chebi(chebi_obo)
 
-        nx.write_gpickle(CHEBI, os.path.join(args.models_path, graph_file))
+        with open(os.path.join(args.models_path, graph_file), 'wb') as fh:
+            pickle.dump(CHEBI, fh)
 
     if args.method == "predict":
 
@@ -119,7 +126,8 @@ def main(args):
             features_list = hf["features"][:]
             features = set(features_list)
 
-        CHEBI = nx.read_gpickle(os.path.join(args.models_path, graph_file))
+        with open(os.path.join(args.models_path, graph_file), 'rb') as fh:
+            CHEBI = pickle.load(fh)
 
         with open(args.input_file) as f:
 

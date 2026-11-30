@@ -2,6 +2,7 @@
 import os
 import sys
 import shutil
+import signal
 import tempfile
 import zlib
 import mimetypes
@@ -104,27 +105,43 @@ class Downloader():
 
     
 
-    def _download_and_decompress_file( self, url, filename):
-        response = reqs.get(url, stream=True)
-        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        
-        with open(filename, 'w+') as f:
-            while True:
-                try:
-                    chunk = response.raw.read(1024)
-                    if not chunk:
-                        break
-                    string = decompressor.decompress(chunk).decode("utf-8",errors='ignore')
-                    f.write(string)
-                except:
-                    pass
-        
+    _CONNECT_TIMEOUT = 60
+    _READ_TIMEOUT = 7200
+    _MAX_ATTEMPTS = 5
+
+    def _download_and_decompress_file(self, url, filename):
+        for attempt in range(self._MAX_ATTEMPTS):
+            try:
+                response = reqs.get(url, stream=True,
+                                    timeout=(self._CONNECT_TIMEOUT, self._READ_TIMEOUT))
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                with open(filename, 'w+') as f:
+                    while True:
+                        chunk = response.raw.read(1024)
+                        if not chunk:
+                            break
+                        string = decompressor.decompress(chunk).decode("utf-8", errors='ignore')
+                        f.write(string)
+                return
+            except Exception as err:
+                self.__log.warning('Attempt %d/%d failed: %s', attempt + 1, self._MAX_ATTEMPTS, str(err))
+                sleep(5)
+        raise Exception('All attempts to download (decompress) failed.')
+
     def _download_file(self, url, filename):
-        response = reqs.get(url, stream=True)
-        chsize = 1024 # 4096
-        with open(filename, 'wb') as f:
-            for chunk in response.iter_content( chunk_size=chsize ):
-                f.write(chunk)
+        for attempt in range(self._MAX_ATTEMPTS):
+            try:
+                response = reqs.get(url, stream=True,
+                                    timeout=(self._CONNECT_TIMEOUT, self._READ_TIMEOUT))
+                chsize = 1024
+                with open(filename, 'wb') as f:
+                    for chunk in response.iter_content(chunk_size=chsize):
+                        f.write(chunk)
+                return
+            except Exception as err:
+                self.__log.warning('Attempt %d/%d failed: %s', attempt + 1, self._MAX_ATTEMPTS, str(err))
+                sleep(5)
+        raise Exception('All attempts to download failed.')
                 
     def download(self):
         """Perform the download."""
@@ -145,16 +162,18 @@ class Downloader():
         self.__log.debug('temp download dir %s', tmp_dir)
         # set wget user agent
 
-        if(self.username!=None and self.password!=None):
+        parsed_scheme = urlparse(self.url).scheme
+        if self.username is not None and self.password is not None and parsed_scheme != 'file':
             tmp_file = os.path.join( tmp_dir, 'dbfile.xml.zip')
             try:
-                response = reqs.get( self.url, auth = HTTPBasicAuth( self.username, self.password ), stream=True )
+                response = reqs.get(self.url, auth=HTTPBasicAuth(self.username, self.password),
+                                    stream=True, timeout=(self._CONNECT_TIMEOUT, self._READ_TIMEOUT))
                 with open(tmp_file, 'wb') as zfile:
                     for i, chunk in enumerate(response.iter_content(chunk_size=1024)):
                         zfile.write(chunk)
-            except:
-                raise Exception('Failed on authenticated data acquirement')
-        else:            
+            except Exception as err:
+                raise Exception('Failed on authenticated data acquirement: %s' % err)
+        else:
             class MyOpener(urllib.request.FancyURLopener):
                 version = 'Mozilla/5.0'
             wget.ulib.urlretrieve = MyOpener().retrieve
@@ -175,9 +194,18 @@ class Downloader():
                 # or has to be downloaded, in case try several times
                 attempts = 0
                 downloaded = False
+
+                def _wget_timeout_handler(signum, frame):
+                    raise TimeoutError("wget download timed out")
+
                 while attempts < 5:
                     try:
-                        wget.download(self.url, tmp_file)
+                        signal.signal(signal.SIGALRM, _wget_timeout_handler)
+                        signal.alarm(self._READ_TIMEOUT)
+                        try:
+                            wget.download(self.url, tmp_file)
+                        finally:
+                            signal.alarm(0)
                         downloaded = True
                         break
                     except Exception as err:
@@ -205,14 +233,23 @@ class Downloader():
         tmp_unzip_dir = os.path.join(tmp_dir, 'unzip')
         os.mkdir(tmp_unzip_dir)
         self.__log.debug('temp unzip dir %s', tmp_unzip_dir)
-        # not a clear way to check if file is compressed, just try
+        # Check magic bytes first — covers cases where the filename extension
+        # does not match actual compression (e.g. wget falls back to self.file)
+        with open(tmp_file, 'rb') as _fb:
+            _magic = _fb.read(2)
+        _is_compressed = _magic == b'\x1f\x8b' or _magic == b'PK'
         mime, compression = mimetypes.guess_type(tmp_file)
         self.__log.debug("MIME %s COMPRESSION %s", mime, compression)
-        if compression not in patoolib.ArchiveMimetypes.values():
+        # compression is None for .zip — check mime and magic bytes too
+        _file_auto_derived = False
+        if (not _is_compressed and
+                mime not in patoolib.ArchiveMimetypes.values() and
+                compression not in patoolib.ArchiveMimetypes.values()):
             self.__log.debug('no need to uncompress %s, copying', tmp_file)
             shutil.move(tmp_file, tmp_unzip_dir)
         else:
             try:
+                _file_auto_derived = self.file is None
                 if(self.file is None):
                     self.file = ('.'.join( tmp_file.split('.')[:-1] )).split('/')[-1]
                 patoolib.extract_archive(tmp_file, outdir=tmp_unzip_dir)
@@ -243,10 +280,16 @@ class Downloader():
                 ' ' + self.dbname + " && "
                 
             if( file_path.endswith('.dmp') ):
+                # pg_restore outputs plain SQL to stdout; filter SET params
+                # unsupported by older PostgreSQL before piping into psql
+                pg_unsupported = 'idle_in_transaction_session_timeout\\|transaction_timeout'
                 cmd2run += 'PGPASSWORD=' + Config().DB.password + \
-                ' pg_restore --no-privileges --no-owner -h ' + Config().DB.host+ \
-                " -U " + Config().DB.user+ \
-                ' -d ' + self.dbname + ' < ' + file_path
+                ' pg_restore --no-privileges --no-owner -f - ' + file_path + \
+                " | grep -v '" + pg_unsupported + "'" + \
+                ' | PGPASSWORD=' + Config().DB.password + \
+                ' psql -h ' + Config().DB.host + \
+                " -U " + Config().DB.user + \
+                ' -d ' + self.dbname
             else:
                 cmd2run += 'PGPASSWORD=' + Config().DB.password + \
                 ' psql -h ' + Config().DB.host+ \
@@ -285,10 +328,14 @@ class Downloader():
         destination = self.data_path
         dirs = os.listdir(source)
         if self.file is not None and self.dbname is None and len(dirs) == 1:
-            source = os.path.join(source, os.listdir(source)[0])
+            extracted_name = os.listdir(source)[0]
+            source = os.path.join(source, extracted_name)
             if not os.path.exists(self.data_path):
                 os.makedirs(self.data_path, 0o775)
-            destination = os.path.join(self.data_path, self.file)
+            # When self.file was auto-derived from the archive name, preserve
+            # the actual extracted name (avoids mangled names like "foo.tar")
+            dest_name = extracted_name if _file_auto_derived else self.file
+            destination = os.path.join(self.data_path, dest_name)
 
         if( not os.path.isfile(destination) ):
             shutil.move(source, destination)

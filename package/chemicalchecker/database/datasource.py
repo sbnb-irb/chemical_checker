@@ -262,7 +262,9 @@ class Datasource(Base):
             "data = inputs[task_id]",  # elements for current job
             "for d in data:",  # elements are indexes
             "    ds = Datasource.get(name=d)",  # query the db
+            "    print('START datasource: ' + str(d), flush=True)",
             "    ds[0].download()",  # start download
+            "    print('DONE datasource: ' + str(d), flush=True)",
             "print('JOB DONE')"
         ]
         script_name = os.path.join(job_path, 'download_script.py')
@@ -294,8 +296,8 @@ class Datasource(Base):
         params["job_name"] = "CC_DOWNLOAD"
         params["elements"] = ds_names
         params["wait"] = True
-        params["cpu"] = 4
-        params["mem_by_core"] = 20
+        params["cpu"] = 1
+        params["mem_by_core"] = 4
         # job command
         singularity_image = cfg.PATH.SINGULARITY_IMAGE
         command = "SINGULARITYENV_PYTHONPATH={} SINGULARITYENV_CC_CONFIG={}" +\

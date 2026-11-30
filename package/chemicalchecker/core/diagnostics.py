@@ -356,7 +356,13 @@ print('JOB DONE')
         params["elements"] = dataset_params
         params["wait"] = False
         params["check_error"] = False
-        params["memory"] = 30  # trial and error
+        # NB: slurm.py no longer honors the plain "memory" kwarg (the --mem
+        # block is commented out); memory is only requested through
+        # --mem-per-cpu, i.e. via "mem_by_core" * "cpu". Without this the
+        # jobs fall back to the partition default and OOM on the large
+        # molecule spaces (B4/B5, C3/C4/C5). Total mem = cpu * mem_by_core.
+        params["cpu"] = kwargs.get("cpu", 4)
+        params["mem_by_core"] = kwargs.get("mem_by_core", 16)  # 4*16 = 64GB
         # job command
         singularity_image = cfg.PATH.SINGULARITY_IMAGE
         command = "SINGULARITYENV_PYTHONPATH={} SINGULARITYENV_CC_CONFIG={}" \
@@ -521,6 +527,10 @@ print('JOB DONE')
 
             # calculate distances of same pairs but in out signature
             my_vectors = self.sign.get_vectors(keys1)[1]
+            # scipy computes the dot products in the input dtype: on integer
+            # signatures (e.g. int8 sign0) they overflow and corrupt distances
+            if np.issubdtype(my_vectors.dtype, np.integer):
+                my_vectors = my_vectors.astype(np.float64)
             if metric == "cosine":
                 from scipy.spatial.distance import cosine as metric
             if metric == "euclidean":

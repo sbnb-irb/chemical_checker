@@ -1,3 +1,98 @@
-version https://git-lfs.github.com/spec/v1
-oid sha256:616b0d927f3fa9113f9d09de81437b4eaf7ca685326de8d2c8b01e537241e12e
-size 2942
+Bootstrap: docker
+From: ubuntu:20.04
+
+%environment
+    # PATHS
+    export PATH=/opt/miniconda3/bin:$PATH
+    . /opt/miniconda3/etc/profile.d/conda.sh
+    conda activate cc_env
+
+%files
+    #add node2vec pre-compiled binaries
+    container/singularity/binaries/node2vec /opt
+    container/snap /opt
+    container/gensim /opt
+    container/cc.yml /opt/environment.yml
+    #container/snap_makefile.config /opt/Makefile.config
+
+%post
+    
+    mkdir -p /tmp && chmod 1777 /tmp
+
+    # update apt
+    apt update -y
+
+    # basic packages (~2 min)
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata
+    apt install -y build-essential  \
+                   gcc \
+                   graphviz \
+                   cmake \
+                   git \
+                   wget \
+                   curl \
+                   vim \
+                   bzip2 \
+                   libbz2-dev \
+                   file \
+                   libxrender-dev \
+                   libxext-dev \
+                   postgresql \
+                   postgresql-contrib \
+                   swig \
+                   python3-dev
+
+    # MS compatible font for plotting (~3 min.)
+    DEBIAN_FRONTEND=noninteractive apt install -y ttf-mscorefonts-installer
+
+    # conda
+    mkdir -p /opt/miniconda3
+    cd /opt/miniconda3 
+    wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
+    bash Miniconda3-latest-Linux-x86_64.sh -p /opt/miniconda3 -b -f
+    rm Miniconda3-latest-Linux-x86_64.sh
+    export PATH=/opt/miniconda3/bin:$PATH
+    export conda_NO_LOW_SPEED_LIMIT=1   # no timeout on conda commands
+    export PIPENV_INSTALL_TIMEOUT=3600   # 1h timeout on pip install commands 
+    export PIP_DEFAULT_TIMEOUT=3600
+
+    conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main
+    conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r
+    # create and activate conda
+    conda update conda -y
+    . /opt/miniconda3/etc/profile.d/conda.sh
+
+    # using conda for speedup
+    conda config --set remote_max_retries 10
+    conda config --set remote_connect_timeout_secs 60
+    conda config --set remote_read_timeout_secs 120
+    conda config --add channels conda-forge
+    for i in 1 2 3; do
+        conda env create --name cc_env --file=/opt/environment.yml && break
+        echo "conda env create attempt $i failed, retrying in 30s..."
+        sleep 30
+    done
+    
+    cp /opt/miniconda3/envs/cc_env/lib/libstdc++.so.6 /lib/x86_64-linux-gnu/libstdc++.so.6
+    
+    conda activate cc_env
+
+     # Installing gensim library from source with the freezed version that contains the correction for new numpy lib
+    cd /opt/gensim
+    pip install .
+    cd /opt/miniconda3
+    
+     # integration of D1
+    pip install git+https://github.com/Maayanlab/geode.git   # Python implementation of the R package GeoDE
+    
+    # Clone the chemical checker package (used as fallback)
+    cd /opt
+    wget https://github.com/git-lfs/git-lfs/releases/download/v3.7.1/git-lfs-linux-amd64-v3.7.1.tar.gz
+    mkdir gitlfs
+    tar -xzf git-lfs-linux-amd64-v3.7.1.tar.gz -C gitlfs
+    cd gitlfs/git-lfs-3.7.1
+    ./install.sh
+    
+    cd /opt
+    git clone https://github.com/sbnb-irb/chemical_checker.git
+    

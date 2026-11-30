@@ -31,8 +31,6 @@ class slurm():
 #
 #
 
-#SBATCH -p sbnb_cpu_zen3,irb_cpu_iclk
-#SBATCH --nodelist=irbccn[05-08],irbccn16
 #SBATCH --nice=2147483645
 
 #SBATCH --time=10-00:00:00
@@ -130,7 +128,8 @@ export SINGULARITY_BIND="/home/sbnb:/aloy/home,/data/sbnb/data:/aloy/data,/data/
         #memory = kwargs.get("memory", 2)
         maxtime = kwargs.get("time", None)
         cpusafe = kwargs.get("cpusafe", True)
-        membycore = int(kwargs.get("mem_by_core", None))
+        membycore_val = kwargs.get("mem_by_core", None)
+        membycore = int(membycore_val) if membycore_val is not None else None
         custom_elements = kwargs.get("custom_chunks", [])
         
         submit_string = 'sbatch --parsable '
@@ -145,6 +144,8 @@ export SINGULARITY_BIND="/home/sbnb:/aloy/home,/data/sbnb/data:/aloy/data,/data/
 
         jobParams = ["#SBATCH -J " + self.job_name]
         jobParams.append("#SBATCH --chdir=" + self.jobdir)
+        if self.queue:
+            jobParams.append("#SBATCH -p " + self.queue)
 
         if( membycore != None ):
             jobParams.append( f"#SBATCH --mem-per-cpu={ membycore }G" )

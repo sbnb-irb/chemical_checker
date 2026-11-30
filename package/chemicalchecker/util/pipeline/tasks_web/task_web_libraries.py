@@ -1,4 +1,5 @@
 import os
+import json
 import shutil
 import tempfile
 
@@ -78,8 +79,8 @@ class Libraries(BaseTask):
                 if lib[0] not in ref_bioactive:
                     ref_bioactive[lib[0]] = set()
                 ref_bioactive[lib[0]].add(lib[1])
-            for lib in lib_bio:
-                ref_bioactive[lib[0]] = list(ref_bioactive[lib[0]])
+            for lib in ref_bioactive:
+                ref_bioactive[lib] = list(ref_bioactive[lib])
             with open(lib_bio_file, 'w') as outfile:
                 json.dump(ref_bioactive, outfile)
     
@@ -125,8 +126,8 @@ class Libraries(BaseTask):
         params["job_name"] = "CC_LIBRARIES"
         params["elements"] = self.libraries
         params["wait"] = True
-        params["memory"] = 20
-        params["cpu"] = 10
+        params["cpu"] = 1
+        params["mem_by_core"] = 16
         # job command
         cc_config_path = self.config.config_path
         cc_package = os.path.join(self.config.PATH.CC_REPO, 'package')

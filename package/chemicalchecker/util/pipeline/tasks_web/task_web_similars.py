@@ -49,12 +49,8 @@ class Similars(BaseTask):
         self.CC_ROOT = params.get('CC_ROOT', None)
         if self.CC_ROOT is None:
             raise Exception('CC_ROOT parameter is not set')
-        self.cc = ChemicalChecker( self.CC_ROOT )    
-            
-        self.MOLECULES_PATH = params.get('MOLECULES_PATH', None)
-        if self.MOLECULES_PATH is None:
-            raise Exception('MOLECULES_PATH parameter is not set')
-            
+        self.cc = ChemicalChecker( self.CC_ROOT )
+
         c = Config()
         self.hpc_env = c.HPC.system
 
@@ -146,8 +142,7 @@ class Similars(BaseTask):
             self.__log.debug("Table similars already exists")
         
         version = self.DB.replace("cc_web_", '')
-        mol_path = self.MOLECULES_PATH
-        
+
         # query to see if there is some data filled in new db
         SELECT_CHECK = f"SELECT DISTINCT (inchikey) FROM similars where version = '{ version }';" 
         rows = psql.qstring( SELECT_CHECK, self.DB)
@@ -166,13 +161,18 @@ class Similars(BaseTask):
         universe_keys = list( set(temp) - done )
         #universe_keys = np.array( universe_keys )
 
+        job_path = None
 
         if( len(universe_keys) > 0 ):
             # get all bioactive compounds from libraries (with pubchem names)
             lib_bio_file = os.path.join(self.tmpdir, "lib_bio.json")
 
-            # save chunks of inchikey pubmed synonyms
-            ik_names_file = os.path.join(self.tmpdir, "inchi_names.json")
+            # inchikey -> pubchem synonym map, written by the `pubchem` task
+            ik_names_file = os.path.join(self.tmpdir, "inchies_names.json")
+            if not os.path.isfile(ik_names_file):
+                raise Exception(
+                    "%s not found! It is produced by the `pubchem` task, "
+                    "which must run before `similars`." % ik_names_file)
 
             self.__log.info("Launching jobs to create json files for " +
                             str(len(universe_keys)) + " molecules")
@@ -213,8 +213,8 @@ class Similars(BaseTask):
             #params["elements"] = universe_keys
             params["custom_chunks"] = custom_elements
             #params["memory"] = 20
-            params["cpu"] = 8
-            params["mem_by_core"] = 5 # sge
+            params["cpu"] = 2
+            params["mem_by_core"] = 8
             params["time"] = '30-00:00:00' 
             params["wait"] = True
             # job command
@@ -230,17 +230,6 @@ class Similars(BaseTask):
             jobs = cluster.submitMultiJob(command, **params)
         
         
-        """
-        self.__log.info("Checking results")
-        missing_keys = list()
-        for i in tqdm(range(len(universe_keys))):
-            inchikey = universe_keys[i]
-            PATH = mol_path + "/%s/%s/%s/%s" % (
-                inchikey[:2], inchikey[2:4], inchikey, 'explore_' + version + '.json')
-            if not os.path.exists(PATH):
-                missing_keys.append(inchikey)
-        """
-
         self.__log.info("Checking results")
         #qty_sql_files = len( os.listdir(sql_path) )
 
@@ -260,7 +249,7 @@ class Similars(BaseTask):
             except:
                 self.__log.info("Indexes already created")
 
-            if( os.path.isdir(job_path) ):
+            if( job_path is not None and os.path.isdir(job_path) ):
                 shutil.rmtree(job_path, ignore_errors=True)
             self.mark_ready()
         else:

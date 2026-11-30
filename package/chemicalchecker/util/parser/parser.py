@@ -40,30 +40,42 @@ class Parser():
         header = fh.readline()
         header_rows = 1
         header = header.rstrip("\n").split("\t")
-        # get indexes
-        bdlig_idx = header.index("Ligand InChI Key")
+        # get indexes. Use BindingDB MonomerID as the stable per-ligand id;
+        # the old "Ligand InChI Key" src_id is now often empty, which made the
+        # dedup collapse all empty-key rows into one.
+        monomer_idx = header.index("BindingDB MonomerID")
         smiles_idx = header.index("Ligand SMILES")
         done = set()
         chunk = list()
         for idx, line in enumerate(fh):
             idx = idx + header_rows
             line = line.rstrip("\n").split("\t")
-            src_id = line[bdlig_idx]
+            src_id = line[monomer_idx]
             smiles = line[smiles_idx]
-            # skip repeated entries
-            if src_id in done:
-                # Parser.__log.debug("skipping line %s: repeated.", idx)
-                continue
-            done.add(src_id)
             if not smiles:
                 # Parser.__log.debug("skipping line %s: missing smiles.", idx)
                 continue
+            # skip repeated ligands (listed once per target/assay); dedup on
+            # MonomerID, falling back to SMILES when it is missing.
+            dedup_key = src_id if src_id else smiles
+            if dedup_key in done:
+                # Parser.__log.debug("skipping line %s: repeated.", idx)
+                continue
+            done.add(dedup_key)
             # the following is always the same
             try:
                 inchikey, inchi = converter.smiles_to_inchi(smiles)
-            except Exception as ex:
-                Parser.__log.warning("line %s: %s", idx, str(ex))
-                inchikey, inchi = None, None
+            except Exception:
+                # BindingDB now appends ChemAxon CXSMILES (e.g. |TLB:..|,
+                # |THB:..|) that RDKit cannot parse. Retry on the core SMILES
+                # (token before the first space). Parseable extensions like |r|
+                # already succeeded above, so their stereochemistry is kept.
+                smiles = smiles.split()[0]
+                try:
+                    inchikey, inchi = converter.smiles_to_inchi(smiles)
+                except Exception as ex:
+                    Parser.__log.warning("line %s: %s", idx, str(ex))
+                    inchikey, inchi = None, None
             id_text = molrepo_name + "_" + src_id
             if inchikey is not None:
                 id_text += ("_" + inchikey)
@@ -126,6 +138,32 @@ class Parser():
         converter = Converter()
 
         file_path = map_paths["CTD_chemicals_diseases"]
+
+        # Structure identifiers from CTD_chemicals.tsv, keyed by bare MeSH id.
+        # These give a deterministic, drift-free route to a structure (PubChem
+        # CID / InChIKey / CasRN), avoiding the decayed CTD->substance bridge.
+        chem_path = map_paths.get("CTD_chemicals")
+        if chem_path is None:
+            guess = os.path.join(os.path.dirname(os.path.dirname(file_path)),
+                                 "CTD_chemicals", "CTD_chemicals.tsv")
+            chem_path = guess if os.path.isfile(guess) else None
+        chem_ids = dict()
+        if chem_path:
+            with open(chem_path, "r") as cfh:
+                for cl in cfh:
+                    if cl.startswith("#"):
+                        continue
+                    cc = cl.rstrip("\n").split("\t")
+                    if len(cc) < 7:
+                        continue
+                    chem_ids[cc[1].replace("MESH:", "")] = {
+                        "cid": cc[3].strip(),
+                        "inchikey": cc[6].strip(),
+                        "casrn": cc[2].strip()}
+        else:
+            Parser.__log.warning("CTD_chemicals.tsv not found; "
+                                 "file-based resolution disabled")
+
         fh = open(os.path.join(file_path), "r")
         done = set()
         chunk = list()
@@ -145,13 +183,22 @@ class Parser():
                 # Parser.__log.debug("skipping line %s: repeated.", idx)
                 continue
             done.add(src_id)
-            # try to conert CTD id to SMILES
             smiles = None
-            try:
-                smiles = converter.ctd_to_smiles(chemicalid)
-            except Exception as ex:
-                Parser.__log.warning("line %s: %s", idx, str(ex))
-            # if that did't work we can still try with the chamical name
+            # 1. deterministic resolution from CTD_chemicals.tsv structure ids
+            ids = chem_ids.get(chemicalid.replace("MESH:", ""))
+            if ids and (ids["cid"] or ids["inchikey"] or ids["casrn"]):
+                try:
+                    smiles = converter.ctd_file_to_smiles(
+                        ids["cid"], ids["inchikey"], ids["casrn"])
+                except Exception as ex:
+                    Parser.__log.warning("line %s: %s", idx, str(ex))
+            # 2. CTD id -> PubChem substance bridge
+            if not smiles:
+                try:
+                    smiles = converter.ctd_to_smiles(chemicalid)
+                except Exception as ex:
+                    Parser.__log.warning("line %s: %s", idx, str(ex))
+            # 3. chemical name fallback (cactus / pubchem)
             if not smiles:
                 try:
                     smiles = converter.chemical_name_to_smiles(chemicalname)
@@ -283,11 +330,7 @@ class Parser():
         except ImportError:
             raise ImportError("requires pybel " +
                               "http://openbabel.org")
-        try:
-            import wget
-        except ImportError:
-            raise ImportError("requires wget " +
-                              "http://bitbucket.org/techtonik/python-wget/src")
+        from .request_helpers import _urlopen_retry
         converter = Converter()
 
         file_path = map_paths["kegg_br"]
@@ -310,11 +353,13 @@ class Parser():
             # download mol if not available
             mol_path = os.path.join(kegg_download, '%s.mol' % src_id)
             if not os.path.isfile(mol_path):
-                url = "http://rest.kegg.jp/get/" + src_id + "/mol"
+                url = "https://rest.kegg.jp/get/" + src_id + "/mol"
                 try:
-                    wget.download(url, mol_path)
-                except Exception:
-                    Parser.__log.error('Cannot download: %s', url)
+                    content = _urlopen_retry(url, timeout=60, retries=5, backoff=5).read()
+                    with open(mol_path, 'wb') as f:
+                        f.write(content)
+                except Exception as err:
+                    Parser.__log.error('Cannot download %s: %s', url, str(err))
                     continue
             mol = pybel.readfile("mol", mol_path)
             for m in mol:
@@ -565,7 +610,10 @@ class Parser():
 
         for s in list(S):
             src_id = s
-            smi = stitch[s]
+            smi = stitch.get(s)
+            if smi is None:
+                Parser.__log.warning("SIDER ID %s: not found in chemicals file, skipping", s)
+                continue
             try:
                 inchikey, inchi = converter.smiles_to_inchi(smi)
             except Exception as ex:
@@ -724,6 +772,7 @@ class Parser():
         file_path = map_paths[molrepo_name]
         chunk = list()
         f = open(file_path, "r")
+        f.readline()  # skip header
         for l in f:
             l = l.rstrip("\n").split("\t")
             if len(l) < 2:
@@ -763,8 +812,8 @@ class Parser():
             l = l.rstrip("\n").split("\t")
             if len(l) < 2:
                 continue
-            src_ids = l[7].split(", ")
-            smis = l[8].split(", ")
+            src_ids = l[6].split(", ")
+            smis = l[7].split(", ")
             for (src_id, smi) in zip(src_ids, smis):
                 try:
                     inchikey, inchi = converter.smiles_to_inchi(smi)
@@ -846,7 +895,7 @@ class Parser():
 
     @staticmethod
     def pharmacodb(file_path, molrepo_name, chunks=1000):
-        from pubchempy import Compound
+        from .request_helpers import _urlopen_retry
         converter = Converter()
         # no file to parse here, but querying the chembl database
         query = "SELECT drug_id, smiles, pubchem FROM drug_annots WHERE smiles IS NOT NULL or pubchem IS NOT NULL"
@@ -860,8 +909,12 @@ class Parser():
             pubchem = row[2]
             if (smiles is None or smiles == "-666") and pubchem is not None:
                 try:
-                    smiles = Compound.from_cid(pubchem).isomeric_smiles
-                except:
+                    url = (
+                        "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound"
+                        "/cid/%s/property/IsomericSMILES/TXT/" % pubchem
+                    )
+                    smiles = _urlopen_retry(url).read().rstrip().decode()
+                except Exception:
                     continue
             if smiles is None or smiles == "-666":
                 continue

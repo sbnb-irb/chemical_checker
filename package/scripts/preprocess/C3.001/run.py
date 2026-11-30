@@ -116,14 +116,16 @@ def parse_bindingdb(ACTS=None, bindingdb_file=None):
 
     header = f.readline()
     header = header.rstrip("\n").split("\t")
-    bdlig_idx = header.index("Ligand InChI Key")
+    # Match the molrepo src_id (BindingDB MonomerID). The "Ligand InChI Key"
+    # column is now frequently empty in BindingDB releases.
+    bdlig_idx = header.index("BindingDB MonomerID")
     smiles_idx = header.index("Ligand SMILES")
     ki_idx = header.index("Ki (nM)")
     ic50_idx = header.index("IC50 (nM)")
     kd_idx = header.index("Kd (nM)")
     ec50_idx = header.index("EC50 (nM)")
     uniprot_ac_idx = header.index(
-        "UniProt (SwissProt) Primary ID of Target Chain")
+        "UniProt (SwissProt) Primary ID of Target Chain 1")
     nchains_idx = header.index(
         "Number of Protein Chains in Target (>1 implies a multichain complex)")
 
@@ -133,12 +135,15 @@ def parse_bindingdb(ACTS=None, bindingdb_file=None):
 
     # Now get the activity.
 
+    min_cols = max(nchains_idx, bdlig_idx, ki_idx, ic50_idx,
+                   kd_idx, ec50_idx, uniprot_ac_idx) + 1
+
     f = open(bindingdb_file, "r")
     f.readline()
     for l in f:
 
         l = l.rstrip("\n").split("\t")
-        if len(l) < nchains_idx:
+        if len(l) < min_cols:
             continue
         if l[nchains_idx] == '':
             continue
@@ -159,6 +164,8 @@ def parse_bindingdb(ACTS=None, bindingdb_file=None):
         uniprot_ac = l[uniprot_ac_idx]
         if not uniprot_ac:
             continue
+#         if( uniprot_ac.find('[')!=-1 ):
+#            uniprot_ac = uniprot_ac['['][0]
         for p in uniprot_ac.split(","):
             ACTS[(inchikey, p, inchikey_inchi[inchikey])] += [act]
     f.close()

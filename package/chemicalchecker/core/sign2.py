@@ -100,15 +100,40 @@ class sign2(BaseSignature, DataSignature):
         if not os.path.isdir(node2vec_path):
             os.makedirs(node2vec_path)
         graph_file = os.path.join(node2vec_path, 'graph.edgelist')
+        n_neig = len(neig1.unique_keys)
+
+        def graph_node_count(path):
+            # number of distinct source nodes (col 0) in the edgelist
+            with open(path, 'r') as fh:
+                return len(set(line.split(maxsplit=1)[0] for line in fh))
+
+        # (Re)build the edgelist when not reusing or when it is missing. When
+        # reusing an existing edgelist, first verify it covers every molecule:
+        # a truncated graph.edgelist is the tell-tale of an earlier
+        # `to_edgelist` that was interrupted (OOM/timeout), and blindly reusing
+        # it would only fail the completeness check below. So we self-heal by
+        # regenerating it, instead of forcing a manual delete + re-run.
         if not reuse or not os.path.isfile(graph_file):
             n2v.to_edgelist(sign1, neig1, graph_file, **graph_kwargs)
-        # check that all molecules are considered in the graph
-        with open(graph_file, 'r') as fh:
-            lines = fh.readlines()
-        graph_mol = set(l.split()[0] for l in lines)
-        # we can just compare the total nr
-        if not len(graph_mol) == len(neig1.unique_keys):
-            raise Exception("Graph %s is missing nodes." % graph_file)
+        else:
+            n_graph = graph_node_count(graph_file)
+            if n_graph != n_neig:
+                self.__log.warn(
+                    "Reused graph %s is incomplete (%d source nodes vs %d "
+                    "molecules in neig1); regenerating from scratch.",
+                    graph_file, n_graph, n_neig)
+                n2v.to_edgelist(sign1, neig1, graph_file, **graph_kwargs)
+        # check that all molecules are considered in the (freshly built) graph
+        n_graph = graph_node_count(graph_file)
+        if n_graph != n_neig:
+            # Regeneration did not fix it: this is no longer a stale-file issue
+            # but a genuine data/resource problem (e.g. to_edgelist killed by
+            # OOM before finishing). Surface the counts so it is diagnosable.
+            raise Exception(
+                "Graph %s is missing nodes: edgelist has %d source nodes but "
+                "neig1 has %d molecules. Regeneration did not fix it, which "
+                "points to a data/resource problem (e.g. to_edgelist killed by "
+                "OOM)." % (graph_file, n_graph, n_neig))
         # save graph stats
         graph_stat_file = os.path.join(self.stats_path, 'graph_stats.json')
         graph = None
@@ -132,13 +157,6 @@ class sign2(BaseSignature, DataSignature):
                 linkpred.performance.toJSON(linkpred_file)
             except Exception as ex:
                 self.__log.error('Problem with LinkPrediction: %s' % str(ex))
-        # copy reduced-full mappingsfrom sign1
-        if "mappings" not in self.info_h5 and "mappings" in sign1.info_h5:
-            self.copy_from(sign1, "mappings")
-        else:
-            self.__log.warn("Cannot copy 'mappings' from sign1.")
-       
-        
         sign2_plot = Plot(self.dataset, self.stats_path)
         sign2_plot.sign_feature_distribution_plot(self)
 
@@ -184,9 +202,21 @@ class sign2(BaseSignature, DataSignature):
         # so we overwrite the original embeddings using the predictor
         sign1_ref = cc_tmp.get_signature('sign1', 'reference', self.dataset)
         sign2_ref = cc_tmp.get_signature('sign2', 'reference', self.dataset)
+
+        def copy_mappings():
+            # copy reduced-full mappings from sign1
+            if "mappings" in sign1.info_h5:
+                self.copy_from(sign1, "mappings")
+            else:
+                self.__log.warn("Cannot copy 'mappings' from sign1.")
+
+        # save_full expands reference to full via the mappings...
+        copy_mappings()
         if oos_predictor:
             self.predict(sign1_full, sign2_full.data_path)
             self.predict(sign1_ref, sign2_ref.data_path)
+            # ...and predict overwrites data_path, so restore them
+            copy_mappings()
         else:
             self.save_full(sign2_full.data_path)
         # finalize signature
@@ -499,7 +529,8 @@ class sign2(BaseSignature, DataSignature):
         params["job_name"] = "CC_SIGN2_GRID_SEARCH_ADANET"
         params["elements"] = elements
         params["wait"] = False
-        params["memory"] = 32
+        # slurm/sge only honor mem_by_core (--mem-per-cpu); cpu defaults to 1
+        params["mem_by_core"] = 32  # 32GB total
         # job command
         singularity_image = Config().PATH.SINGULARITY_IMAGE
         command = "singularity exec {} python {} <TASK_ID> <FILE>".format(
@@ -578,7 +609,8 @@ class sign2(BaseSignature, DataSignature):
         params["job_name"] = "CC_SIGN2_GRID_SEARCH_NODE2VEC"
         params["elements"] = elements
         params["wait"] = False
-        params["memory"] = 6
+        # slurm/sge only honor mem_by_core (--mem-per-cpu); cpu defaults to 1
+        params["mem_by_core"] = 6  # 6GB total
         # job command
         singularity_image = Config().PATH.SINGULARITY_IMAGE
         command = "singularity exec {} python {} <TASK_ID> <FILE>".format(
